@@ -7,13 +7,13 @@ use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::{Host, Setup};
+use cargo_plane_provider::{BuildEnvironment, Host, Setup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::gh::Gh;
 
-const USAGE: &str = "\
+const CARGO_INTRO: &str = "\
 Usage: cargo plane [--remote <name>] setup codespace [options]
 
 Interactively logs in to GitHub (with the `codespace` scope) if needed, creates
@@ -24,7 +24,21 @@ Commit and push that file before creating or rebuilding a codespace to use it.
 Then checks that the codespace has rsync, a C compiler and cargo, and offers
 to install what's missing. Safe to rerun. Delete the codespace with
 `cargo plane purge codespace`.
+";
 
+const DOCKER_INTRO: &str = "\
+Usage: docker plane [--remote <name>] setup codespace [options]
+
+Interactively logs in to GitHub (with the `codespace` scope) if needed, creates
+a codespace for the current project's repository or picks an existing one, and
+adds the remote (default name: codespace) to the project's .docker/plane.toml.
+Then checks that Docker is usable in the codespace. GitHub's default image has
+it; your own dev container needs the docker-in-docker and sshd features, which
+setup does not add for you. Safe to rerun. Delete the codespace with
+`docker plane purge codespace`.
+";
+
+const OPTIONS: &str = "
 Options:
   -y, --yes                  accept defaults, creation and tool installation without prompts
   --repo <owner/repo>         repository (default: detected from the current project)
@@ -32,7 +46,7 @@ Options:
   --machine <name>            machine type (default: a 4-CPU machine, or largest available)
   --ram <GB>                  choose the fewest CPUs with at least this much RAM (whole GB)
   --idle-timeout <minutes>    stop after 5-240 idle minutes (default: 30)
-  --devcontainer-path <path>  project devcontainer.json to update and use
+  --devcontainer-path <path>  project devcontainer.json to use (cargo-plane also updates it)
 
 --machine and --ram are mutually exclusive. Machine and idle timeout options
 only affect new codespaces; an existing configured codespace is reused. --yes creates a new
@@ -54,7 +68,15 @@ struct Options {
     devcontainer_path: Option<String>,
 }
 
-fn parse_args(args: &[String]) -> Result<Option<Options>> {
+fn usage(environment: BuildEnvironment) -> String {
+    let intro = match environment {
+        BuildEnvironment::Cargo => CARGO_INTRO,
+        BuildEnvironment::Docker => DOCKER_INTRO,
+    };
+    format!("{intro}{OPTIONS}")
+}
+
+fn parse_args(args: &[String], usage: &str) -> Result<Option<Options>> {
     let mut opts = Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -98,7 +120,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>> {
                     _ => unreachable!(),
                 }
             }
-            other => bail!("unknown option `{other}` for `setup codespace`\n\n{USAGE}"),
+            other => bail!("unknown option `{other}` for `setup codespace`\n\n{usage}"),
         }
     }
     if opts.machine.is_some() && opts.ram.is_some() {
@@ -108,27 +130,34 @@ fn parse_args(args: &[String]) -> Result<Option<Options>> {
 }
 
 pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
-    let Some(opts) = parse_args(&setup.args)? else {
-        print!("{USAGE}");
+    let environment = setup.environment();
+    let command = environment.command();
+    let usage = usage(environment);
+    let Some(opts) = parse_args(&setup.args, &usage)? else {
+        print!("{usage}");
         return Ok(());
     };
     if !opts.yes && !host.interactive() {
-        bail!("`cargo plane setup codespace` asks questions; pass --yes or run it in a terminal");
+        bail!("`{command} setup codespace` asks questions; pass --yes or run it in a terminal");
     }
     let remote = &setup.remote;
 
-    let gh = Gh::locate(None).context(
-        "cargo-plane manages codespaces through the GitHub CLI; install `gh` \
-         (https://cli.github.com) and rerun",
-    )?;
+    let gh = Gh::locate(None).with_context(|| {
+        format!(
+            "{} manages codespaces through the GitHub CLI; install `gh` \
+             (https://cli.github.com) and rerun",
+            environment.tool()
+        )
+    })?;
     host.status("Found", &format!("gh at {}", gh.path().display()));
     ensure_login(&gh, opts.yes)?;
 
-    let root = setup
-        .project_dir
-        .as_ref()
-        .context("run `cargo plane setup codespace` inside the project you want a codespace for")?;
-    super::devcontainer::ensure_rust(root, opts.devcontainer_path.as_deref(), host)?;
+    let root = setup.project_dir.as_ref().with_context(|| {
+        format!("run `{command} setup codespace` inside the project you want a codespace for")
+    })?;
+    if environment == BuildEnvironment::Cargo {
+        super::devcontainer::ensure_rust(root, opts.devcontainer_path.as_deref(), host)?;
+    }
     let configured = setup
         .config
         .as_ref()
@@ -137,10 +166,7 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
 
     let name = if let Some(name) = &opts.codespace {
         gh.codespace(name)?;
-        host.warn(
-            "`cargo plane purge` deletes the whole codespace, including your work in it; \
-             only use it on one you can throw away",
-        );
+        host.warn(&purge_warning(environment));
         name.clone()
     } else {
         match configured {
@@ -158,13 +184,29 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("project");
-                pick_or_create(&gh, host, root, project, &opts)?
+                pick_or_create(&gh, host, root, project, &opts, environment)?
             }
         }
     };
     host.save_config(&json!({ "codespace": name }))?;
 
-    provision(host, opts.yes)
+    match environment {
+        BuildEnvironment::Cargo => provision(host, opts.yes),
+        BuildEnvironment::Docker => cargo_plane_provider::require_docker(host).context(
+            "the codespace needs Docker; GitHub's default image has it, your own dev \
+             container needs the docker-in-docker feature \
+             (ghcr.io/devcontainers/features/docker-in-docker): add it, push, and \
+             rebuild the codespace",
+        ),
+    }
+}
+
+fn purge_warning(environment: BuildEnvironment) -> String {
+    format!(
+        "`{} purge` deletes the whole codespace, including your work in it; \
+         only use it on one you can throw away",
+        environment.command()
+    )
 }
 
 fn ensure_login(gh: &Gh, yes: bool) -> Result<()> {
@@ -218,6 +260,7 @@ fn pick_or_create(
     root: &Path,
     project: &str,
     opts: &Options,
+    environment: BuildEnvironment,
 ) -> Result<String> {
     let default_repo = opts.repo.clone().or_else(|| {
         gh.command(&[
@@ -247,7 +290,7 @@ fn pick_or_create(
     };
 
     if opts.yes {
-        return create(gh, host, &repo, project, opts);
+        return create(gh, host, &repo, project, opts, environment);
     }
 
     let existing = gh.codespaces(&repo)?;
@@ -271,10 +314,7 @@ fn pick_or_create(
             }
             match answer.parse::<usize>() {
                 Ok(n) if (1..=existing.len()).contains(&n) => {
-                    host.warn(
-                        "`cargo plane purge` deletes the whole codespace, including your \
-                         work in it; only use it on one you can throw away",
-                    );
+                    host.warn(&purge_warning(environment));
                     return Ok(existing[n - 1].name.clone());
                 }
                 _ => host.warn(&format!("pick a number from 1 to {}, or n", existing.len())),
@@ -282,7 +322,7 @@ fn pick_or_create(
         }
     }
 
-    create(gh, host, &repo, project, opts)
+    create(gh, host, &repo, project, opts, environment)
 }
 
 #[derive(Deserialize)]
@@ -301,7 +341,14 @@ struct Machine {
     storage_in_bytes: u64,
 }
 
-fn create(gh: &Gh, host: &dyn Host, repo: &str, project: &str, opts: &Options) -> Result<String> {
+fn create(
+    gh: &Gh,
+    host: &dyn Host,
+    repo: &str,
+    project: &str,
+    opts: &Options,
+    environment: BuildEnvironment,
+) -> Result<String> {
     let mut machines = gh
         .json::<Machines, _>(&["api", &format!("repos/{repo}/codespaces/machines")])
         .map(|m| m.machines)
@@ -371,7 +418,10 @@ fn create(gh: &Gh, host: &dyn Host, repo: &str, project: &str, opts: &Options) -
             }
         }
     };
-    let display_name: String = format!("cargo-plane {project}").chars().take(48).collect();
+    let display_name: String = format!("{} {project}", environment.tool())
+        .chars()
+        .take(48)
+        .collect();
 
     eprintln!();
     eprintln!("  Repository:  {repo} (default branch)");
@@ -385,7 +435,7 @@ fn create(gh: &Gh, host: &dyn Host, repo: &str, project: &str, opts: &Options) -
     eprintln!("  - storage, per GB-month until the codespace is deleted");
     eprintln!("  Personal accounts get a monthly allowance of both for free. GitHub deletes");
     eprintln!("  stopped codespaces after their retention period (30 days by default).");
-    eprintln!("Delete it earlier with `cargo plane purge`.");
+    eprintln!("Delete it earlier with `{} purge`.", environment.command());
     if !opts.yes && !host.confirm("Create this codespace?", false)? {
         bail!("aborted");
     }
@@ -459,8 +509,9 @@ fn create(gh: &Gh, host: &dyn Host, repo: &str, project: &str, opts: &Options) -
     match new.as_slice() {
         [name] => Ok(name.clone()),
         _ => bail!(
-            "can't tell which codespace was just created; add it to .cargo/plane.toml yourself \
-             (`provider = \"codespace\"`, `codespace = \"<name from gh codespace list>\"`)"
+            "can't tell which codespace was just created; add it to {} yourself \
+             (`provider = \"codespace\"`, `codespace = \"<name from gh codespace list>\"`)",
+            environment.config_file()
         ),
     }
 }

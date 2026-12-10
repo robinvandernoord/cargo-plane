@@ -7,28 +7,67 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::{Host, Setup};
+use cargo_plane_provider::{BuildEnvironment, Host, Setup};
 use serde_json::{Value, json};
 
-use super::flyctl::{self, Flyctl, METADATA_KEY, METADATA_VALUE};
+use super::flyctl::{
+    self, ENVIRONMENT_DOCKER, ENVIRONMENT_KEY, Flyctl, METADATA_KEY, METADATA_VALUE,
+};
 
-const DOCKERFILE: &str = include_str!("../image/Dockerfile");
-const ENTRYPOINT: &str = include_str!("../image/entrypoint.sh");
+/// The files a builder image is made from, per build environment.
+struct Image {
+    dockerfile: &'static str,
+    /// The name the Dockerfile copies the entrypoint from.
+    entrypoint_name: &'static str,
+    entrypoint: &'static str,
+    /// Where the default image's build context is cached.
+    cache_dir: &'static str,
+}
+
+fn image(environment: BuildEnvironment) -> Image {
+    match environment {
+        BuildEnvironment::Cargo => Image {
+            dockerfile: include_str!("../image/Dockerfile"),
+            entrypoint_name: "entrypoint.sh",
+            entrypoint: include_str!("../image/entrypoint.sh"),
+            cache_dir: "fly-build",
+        },
+        BuildEnvironment::Docker => Image {
+            dockerfile: include_str!("../image/Dockerfile.docker"),
+            entrypoint_name: "entrypoint-docker.sh",
+            entrypoint: include_str!("../image/entrypoint-docker.sh"),
+            cache_dir: "fly-build-docker",
+        },
+    }
+}
+
 const VOLUME: &str = "cargo_plane_data";
 const MACHINE_NAME: &str = "cargo-plane-builder";
 const DEFAULT_VM_SIZE: &str = "performance-4x";
 
-const USAGE: &str = "\
+const CARGO_INTRO: &str = "\
 Usage: cargo plane [--remote <name>] setup fly [options]
 
 Interactively installs flyctl if needed, logs in to Fly.io, creates an app,
 a volume and a throwaway builder machine for the current project, and adds
 the remote (default name: fly) to the project's .cargo/plane.toml. Safe to
 rerun: existing parts are reused. Delete it all with `cargo plane purge fly`.
+";
 
+const DOCKER_INTRO: &str = "\
+Usage: docker plane [--remote <name>] setup fly [options]
+
+Interactively installs flyctl if needed, logs in to Fly.io, creates an app,
+a volume and a throwaway Docker host machine for the current project, and adds
+the remote (default name: fly) to the project's .docker/plane.toml. Docker's
+data, with the BuildKit cache, lives on the volume. Safe to rerun: existing
+parts are reused. Delete it all with `docker plane purge fly`.
+";
+
+const OPTIONS: &str = "
 Options:
   -y, --yes            accept defaults, installation and resource creation without prompts
-  --app <name>         app name (default: configured app, or cargo-plane-<project>-<user>)
+  --app <name>         app name (default: configured app, or <tool>-<project>-<user>)
   --org <slug>         organization (default: only available org, otherwise personal)
   --region <code>      region; required with --yes
   --machine <size>     machine size (default: performance-4x)
@@ -44,6 +83,14 @@ Options:
 Existing builders are reused unless --rebuild is passed. Existing volumes
 are kept; their region must match --region and --volume-size does not resize them.
 ";
+
+fn usage(environment: BuildEnvironment) -> String {
+    let intro = match environment {
+        BuildEnvironment::Cargo => CARGO_INTRO,
+        BuildEnvironment::Docker => DOCKER_INTRO,
+    };
+    format!("{intro}{}", OPTIONS.replace("<tool>", environment.tool()))
+}
 
 #[derive(Default)]
 struct Options {
@@ -62,15 +109,22 @@ struct Options {
 }
 
 pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
-    let Some(opts) = parse_args(&setup.args)? else {
-        print!("{USAGE}");
+    let environment = setup.environment();
+    let command = environment.command();
+    let usage = usage(environment);
+    let Some(opts) = parse_args(&setup.args, &usage)? else {
+        print!("{usage}");
         return Ok(());
     };
     if let Some(dir) = &opts.eject {
-        write_build_files(dir)?;
+        write_build_files(dir, environment)?;
         host.status(
             "Wrote",
-            &format!("Dockerfile and entrypoint.sh to {}", dir.display()),
+            &format!(
+                "Dockerfile and {} to {}",
+                image(environment).entrypoint_name,
+                dir.display()
+            ),
         );
         return Ok(());
     }
@@ -79,19 +133,18 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
     }
     if !opts.yes && !host.interactive() {
         bail!(
-            "`cargo plane setup fly` asks questions; pass --yes with --region, or run it in a terminal"
+            "`{command} setup fly` asks questions; pass --yes with --region, or run it in a terminal"
         );
     }
     let remote_name = &setup.remote;
 
-    let fly = ensure_flyctl(host, opts.yes)?;
+    let fly = ensure_flyctl(host, opts.yes, environment)?;
     ensure_login(&fly, host, opts.yes)?;
 
     // One throwaway machine per project, configured in that project.
-    let root = setup
-        .project_dir
-        .as_ref()
-        .context("run `cargo plane setup fly` inside the project you want a build machine for")?;
+    let root = setup.project_dir.as_ref().with_context(|| {
+        format!("run `{command} setup fly` inside the project you want a build machine for")
+    })?;
     let configured_app = setup
         .config
         .as_ref()
@@ -101,9 +154,13 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("project");
-    let default_app = configured_app
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_app_name(project, &std::env::var("USER").unwrap_or_default()));
+    let default_app = configured_app.map(str::to_owned).unwrap_or_else(|| {
+        default_app_name(
+            environment,
+            project,
+            &std::env::var("USER").unwrap_or_default(),
+        )
+    });
     let app = match &opts.app {
         Some(app) => app.clone(),
         None => ask(
@@ -120,6 +177,17 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
     } else {
         None
     };
+    if let Some(machine) = &builder
+        && machine.environment() != environment
+        && !opts.rebuild
+    {
+        bail!(
+            "the builder machine in {app} was set up for {}, not {}; choose another app, \
+             or pass --rebuild to replace its image (the volume is kept)",
+            machine.environment().tool(),
+            environment.tool()
+        );
+    }
 
     match &builder {
         Some(machine) if !opts.rebuild => {
@@ -133,7 +201,7 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
             save_config(host, remote_name, &app, configured_app, None)?;
         }
         _ => {
-            let plan = ask_plan(&fly, host, &app, app_exists, &opts)?;
+            let plan = ask_plan(&fly, host, &app, app_exists, &opts, environment)?;
             if !opts.yes && !host.confirm("Create these resources?", false)? {
                 bail!("aborted");
             }
@@ -146,11 +214,12 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
                 &plan,
                 builder.as_ref().map(|m| m.id.as_str()),
                 &opts,
+                environment,
             )
             .map_err(|err| {
                 err.context(format!(
                     "setup failed partway; rerun it to continue, or remove what was \
-                     created with `cargo plane --remote {remote_name} purge`"
+                     created with `{command} --remote {remote_name} purge`"
                 ))
             })?;
         }
@@ -158,7 +227,7 @@ pub fn setup(setup: &Setup, host: &dyn Host) -> Result<()> {
     Ok(())
 }
 
-fn parse_args(args: &[String]) -> Result<Option<Options>> {
+fn parse_args(args: &[String], usage: &str) -> Result<Option<Options>> {
     let mut opts = Options::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -207,7 +276,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>> {
                 opts.eject = Some(iter.next().context("--eject needs a directory")?.into())
             }
             "-h" | "--help" => return Ok(None),
-            other => bail!("unknown option `{other}` for `setup fly`\n\n{USAGE}"),
+            other => bail!("unknown option `{other}` for `setup fly`\n\n{usage}"),
         }
     }
     Ok(Some(opts))
@@ -222,12 +291,15 @@ fn ask(host: &dyn Host, question: &str, default: Option<&str>, yes: bool) -> Res
     host.ask(question, default)
 }
 
-fn ensure_flyctl(host: &dyn Host, yes: bool) -> Result<Flyctl> {
+fn ensure_flyctl(host: &dyn Host, yes: bool, environment: BuildEnvironment) -> Result<Flyctl> {
     if let Some(fly) = Flyctl::locate(None) {
         host.status("Found", &format!("flyctl at {}", fly.path().display()));
         return Ok(fly);
     }
-    eprintln!("cargo-plane manages Fly.io machines through flyctl, which isn't installed.");
+    eprintln!(
+        "{} manages Fly.io machines through flyctl, which isn't installed.",
+        environment.tool()
+    );
     let question = format!(
         "Download the latest flyctl from GitHub into {}?",
         flyctl::install_dir()?.display()
@@ -280,6 +352,7 @@ fn ask_plan(
     app: &str,
     app_exists: bool,
     opts: &Options,
+    environment: BuildEnvironment,
 ) -> Result<Plan> {
     let org = if app_exists {
         None
@@ -349,7 +422,10 @@ fn ask_plan(
         host.warn(&format!("unknown size `{name}`"));
     };
     let (vm_size, memory_mb) = match vm_size {
-        Some(size) => (size.name.clone(), ask_memory(host, size, opts)?),
+        Some(size) => (
+            size.name.clone(),
+            ask_memory(host, size, opts, environment)?,
+        ),
         None => {
             if opts.memory_mb.is_some() {
                 bail!(
@@ -373,7 +449,12 @@ fn ask_plan(
             Some(gb) => gb,
             None => ask_number(
                 host,
-                "Volume size in GB (toolchain, registry cache, target dirs)",
+                match environment {
+                    BuildEnvironment::Cargo => {
+                        "Volume size in GB (toolchain, registry cache, target dirs)"
+                    }
+                    BuildEnvironment::Docker => "Volume size in GB (images, BuildKit cache)",
+                },
                 20,
                 opts.yes,
             )?,
@@ -432,7 +513,10 @@ fn ask_plan(
     eprintln!(
         "  - the volume, per GB per month, until it's deleted; the machine stopping doesn't delete it"
     );
-    eprintln!("Delete everything later with `cargo plane purge`.");
+    eprintln!(
+        "Delete everything later with `{} purge`.",
+        environment.command()
+    );
 
     Ok(Plan {
         org,
@@ -573,6 +657,7 @@ fn create(
     plan: &Plan,
     old_machine: Option<&str>,
     opts: &Options,
+    environment: BuildEnvironment,
 ) -> Result<()> {
     if let Some(org) = &plan.org {
         host.status("Creating", &format!("app {app}"));
@@ -614,6 +699,8 @@ fn create(
             &["machine", "destroy", id, "--app", app, "--force"],
             opts.yes,
         )?;
+        // A running proxy still points at the machine that's gone.
+        super::stop_proxy(app)?;
     }
 
     let key = fs::read_to_string(&plan.ssh_key)
@@ -625,8 +712,8 @@ fn create(
             (path.parent().unwrap().to_path_buf(), path)
         }
         None => {
-            let dir = cargo_plane_provider::cache_dir()?.join("fly-build");
-            write_build_files(&dir)?;
+            let dir = cargo_plane_provider::cache_dir()?.join(image(environment).cache_dir);
+            write_build_files(&dir, environment)?;
             (dir.clone(), dir.join("Dockerfile"))
         }
     };
@@ -665,6 +752,12 @@ fn create(
     ]
     .map(String::from)
     .to_vec();
+    if environment == BuildEnvironment::Docker {
+        args.extend([
+            "--metadata".into(),
+            format!("{ENVIRONMENT_KEY}={ENVIRONMENT_DOCKER}"),
+        ]);
+    }
     if let Some(memory_mb) = plan.memory_mb {
         args.extend(["--vm-memory".into(), memory_mb.to_string()]);
     }
@@ -705,11 +798,12 @@ fn find_volume(fly: &Flyctl, app: &str) -> Result<Option<String>> {
     }))
 }
 
-fn write_build_files(dir: &Path) -> Result<()> {
+fn write_build_files(dir: &Path, environment: BuildEnvironment) -> Result<()> {
+    let image = image(environment);
     fs::create_dir_all(dir)?;
-    fs::write(dir.join("Dockerfile"), DOCKERFILE)?;
-    let entrypoint = dir.join("entrypoint.sh");
-    fs::write(&entrypoint, ENTRYPOINT)?;
+    fs::write(dir.join("Dockerfile"), image.dockerfile)?;
+    let entrypoint = dir.join(image.entrypoint_name);
+    fs::write(&entrypoint, image.entrypoint)?;
     fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
@@ -736,9 +830,10 @@ fn save_config(
     host.save_config(&config)
 }
 
-/// `cargo-plane-<project>-<user>`: recognizable in the Fly dashboard and
-/// likely unique. Fly app names are lowercase letters, digits and dashes.
-fn default_app_name(project: &str, user: &str) -> String {
+/// `<tool>-<project>-<user>`, e.g. `cargo-plane-myapp-me`: recognizable in the
+/// Fly dashboard and likely unique. Fly app names are lowercase letters,
+/// digits and dashes.
+fn default_app_name(environment: BuildEnvironment, project: &str, user: &str) -> String {
     let slug = |s: &str| {
         s.to_lowercase()
             .chars()
@@ -749,7 +844,7 @@ fn default_app_name(project: &str, user: &str) -> String {
             .collect::<Vec<_>>()
             .join("-")
     };
-    let mut name = format!("cargo-plane-{}", slug(project));
+    let mut name = format!("{}-{}", environment.tool(), slug(project));
     let user = slug(user);
     if !user.is_empty() {
         name = format!("{name}-{user}");
@@ -809,7 +904,12 @@ fn vm_sizes(fly: &Flyctl) -> Vec<VmSize> {
 }
 
 /// Ask for RAM within the size's limits; `None` keeps the preset.
-fn ask_memory(host: &dyn Host, size: &VmSize, opts: &Options) -> Result<Option<u64>> {
+fn ask_memory(
+    host: &dyn Host,
+    size: &VmSize,
+    opts: &Options,
+    environment: BuildEnvironment,
+) -> Result<Option<u64>> {
     let (min, max) = size.memory_range();
     if let Some(mb) = opts.memory_mb {
         if !(min..=max).contains(&mb) || mb % 256 != 0 {
@@ -826,10 +926,14 @@ fn ask_memory(host: &dyn Host, size: &VmSize, opts: &Options) -> Result<Option<u
         return Ok(None);
     }
     let question = format!(
-        "RAM for {} ({} to {}; Rust builds like lots of it)",
+        "RAM for {} ({} to {}; {} builds like lots of it)",
         size.name,
         format_mb(min),
-        format_mb(max)
+        format_mb(max),
+        match environment {
+            BuildEnvironment::Cargo => "Rust",
+            BuildEnvironment::Docker => "image",
+        }
     );
     loop {
         let answer = host.ask(&question, Some(&format_mb(size.memory_mb)))?;
@@ -878,15 +982,20 @@ mod tests {
     fn app_name_from_project() {
         // SAFETY: tests in this module don't read USER concurrently.
         unsafe { std::env::set_var("USER", "Robin") };
+        let cargo = BuildEnvironment::Cargo;
         assert_eq!(
-            default_app_name("tileception", "Robin"),
+            default_app_name(cargo, "tileception", "Robin"),
             "cargo-plane-tileception-robin"
         );
         assert_eq!(
-            default_app_name("My_Crate.rs", "robin"),
+            default_app_name(cargo, "My_Crate.rs", "robin"),
             "cargo-plane-my-crate-rs-robin"
         );
-        assert!(default_app_name(&"x".repeat(100), "robin").len() <= 63);
+        assert!(default_app_name(cargo, &"x".repeat(100), "robin").len() <= 63);
+        assert_eq!(
+            default_app_name(BuildEnvironment::Docker, "shop", "robin"),
+            "docker-plane-shop-robin"
+        );
     }
 
     #[test]

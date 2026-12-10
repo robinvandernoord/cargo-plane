@@ -1,0 +1,14 @@
+# Docker host for docker-plane on a Fly.io Machine.
+# Docker's data (images, the BuildKit container and its cache) lives on the
+# /data volume, so builds stay cached across machine restarts.
+FROM debian:trixie-slim
+
+# sshd listens on 2222: port 22 belongs to Fly's own SSH server (`fly ssh console`).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends docker.io docker-cli openssh-server iproute2 kmod ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd \
+ && printf 'Port 2222\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/plane.conf
+
+COPY --chmod=755 entrypoint-docker.sh /usr/local/bin/docker-plane-entrypoint
+ENTRYPOINT ["/usr/local/bin/docker-plane-entrypoint"]

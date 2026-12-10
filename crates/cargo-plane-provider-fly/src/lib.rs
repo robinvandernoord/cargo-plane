@@ -17,7 +17,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::{Endpoint, Host, Provider, Setup};
+use cargo_plane_provider::{BuildEnvironment, Endpoint, Host, Provider, Setup};
 use serde::Deserialize;
 
 use self::flyctl::{Flyctl, Machine};
@@ -33,6 +33,9 @@ pub struct Config {
     user: String,
     /// Path to flyctl; found automatically when unset.
     flyctl: Option<String>,
+    /// Set by docker-plane: the machine is a Docker host, not a Rust one.
+    #[serde(default)]
+    build_environment: BuildEnvironment,
 }
 
 fn default_user() -> String {
@@ -52,13 +55,28 @@ impl Config {
     }
 
     fn machine(&self, fly: &Flyctl) -> Result<Machine> {
-        fly.builder(&self.app, self.machine.as_deref())?
+        let machine = fly
+            .builder(&self.app, self.machine.as_deref())?
             .with_context(|| {
                 format!(
-                    "no cargo-plane machine found in Fly app `{}`; run `cargo plane setup fly`",
-                    self.app
+                    "no {} machine found in Fly app `{}`; run `{} setup fly`",
+                    self.build_environment.tool(),
+                    self.app,
+                    self.build_environment.command()
                 )
-            })
+            })?;
+        // A Rust builder has no Docker daemon, and a Docker host no toolchain.
+        if machine.environment() != self.build_environment {
+            bail!(
+                "the machine in Fly app `{}` was set up for {}, not {}; run `{} setup fly` \
+                 with another app, or with --rebuild to replace its image",
+                self.app,
+                machine.environment().tool(),
+                self.build_environment.tool(),
+                self.build_environment.command()
+            );
+        }
+        Ok(machine)
     }
 
     /// Stable per app, so several Fly remotes don't fight over one port.
@@ -74,7 +92,7 @@ impl Config {
     }
 
     fn pid_file(&self) -> Result<PathBuf> {
-        Ok(cargo_plane_provider::cache_dir()?.join(format!("fly-proxy-{}.pid", self.app)))
+        pid_file(&self.app)
     }
 
     fn ensure_proxy(&self, fly: &Flyctl, machine: &Machine) -> Result<()> {
@@ -113,17 +131,26 @@ impl Config {
     }
 
     fn stop_proxy(&self) -> Result<()> {
-        let pid_file = self.pid_file()?;
-        if let Ok(pid) = fs::read_to_string(&pid_file) {
-            // The pid may be stale; failing to kill it is fine.
-            let _ = Command::new("kill")
-                .arg(pid.trim())
-                .stderr(Stdio::null())
-                .status();
-            let _ = fs::remove_file(pid_file);
-        }
-        Ok(())
+        stop_proxy(&self.app)
     }
+}
+
+fn pid_file(app: &str) -> Result<PathBuf> {
+    Ok(cargo_plane_provider::cache_dir()?.join(format!("fly-proxy-{app}.pid")))
+}
+
+/// Stop the background `fly proxy` for `app`, if we started one.
+fn stop_proxy(app: &str) -> Result<()> {
+    let pid_file = pid_file(app)?;
+    if let Ok(pid) = fs::read_to_string(&pid_file) {
+        // The pid may be stale; failing to kill it is fine.
+        let _ = Command::new("kill")
+            .arg(pid.trim())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(pid_file);
+    }
+    Ok(())
 }
 
 impl Provider for Fly {
@@ -214,7 +241,10 @@ impl Provider for Fly {
 
     fn purge(&self, config: &Config, host: &dyn Host) -> Result<bool> {
         if !host.interactive() {
-            bail!("`cargo plane purge` asks for confirmation; run it in a terminal");
+            bail!(
+                "`{} purge` asks for confirmation; run it in a terminal",
+                config.build_environment.command()
+            );
         }
         let fly = config.flyctl()?;
         let app = &config.app;

@@ -3,7 +3,7 @@
 mod setup;
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::{Endpoint, Host, Provider, Setup};
+use cargo_plane_provider::{BuildEnvironment, Endpoint, Host, Provider, Setup};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -21,6 +21,20 @@ and zypper. Other systems can use tools installed manually.
 Safe to rerun; existing settings are preserved unless overridden.
 ";
 
+const DOCKER_SETUP_USAGE: &str = "\
+Usage: docker plane [--remote <name>] setup ssh [host] [--host <host>] [--user <name>] [--port <port>] [--yes]
+
+Configure an existing SSH host (a hostname or ~/.ssh/config alias) that runs
+Docker. Without a host argument, asks for one in a terminal. User and port
+default to your SSH configuration. Saves .docker/plane.toml, then checks that
+the SSH user can use Docker there. Docker itself is not installed for you:
+install and start it yourself and give that user access to its socket.
+docker-plane then lets Buildx start a BuildKit container on the host. --yes
+skips the hostname question and reuses an existing configured hostname.
+--host is an alias for the positional hostname.
+Safe to rerun; existing settings are preserved unless overridden.
+";
+
 #[derive(Deserialize)]
 pub struct Config {
     /// Hostname or `~/.ssh/config` alias.
@@ -35,8 +49,13 @@ impl Provider for Ssh {
     type Config = Config;
 
     fn setup(&self, setup: &Setup, host: &dyn Host) -> Result<()> {
+        let environment = setup.environment();
+        let usage = match environment {
+            BuildEnvironment::Cargo => SETUP_USAGE,
+            BuildEnvironment::Docker => DOCKER_SETUP_USAGE,
+        };
         if setup.args.iter().any(|arg| arg == "-h" || arg == "--help") {
-            print!("{SETUP_USAGE}");
+            print!("{usage}");
             return Ok(());
         }
         let mut update = json!({});
@@ -76,7 +95,7 @@ impl Provider for Ssh {
                 name if !name.starts_with('-') && update.get("host").is_none() => {
                     update["host"] = json!(name);
                 }
-                other => bail!("unexpected argument `{other}` for `setup ssh`\n\n{SETUP_USAGE}"),
+                other => bail!("unexpected argument `{other}` for `setup ssh`\n\n{usage}"),
             }
         }
         if update.get("host").is_none() {
@@ -89,9 +108,12 @@ impl Provider for Ssh {
                 host.ask("SSH hostname or alias", existing)?
             } else {
                 existing
-                    .context(
-                        "provide a host with `cargo plane setup ssh <host>`, or run in a terminal",
-                    )?
+                    .with_context(|| {
+                        format!(
+                            "provide a host with `{} setup ssh <host>`, or run in a terminal",
+                            environment.command()
+                        )
+                    })?
                     .to_owned()
             };
             update["host"] = json!(name);
@@ -101,7 +123,10 @@ impl Provider for Ssh {
             bail!("provide a nonempty SSH hostname or alias");
         }
         host.save_config(&update)?;
-        setup::provision(host, yes)
+        match environment {
+            BuildEnvironment::Cargo => setup::provision(host, yes),
+            BuildEnvironment::Docker => cargo_plane_provider::require_docker(host),
+        }
     }
 
     fn up(&self, config: &Config, _: &dyn Host) -> Result<Endpoint> {

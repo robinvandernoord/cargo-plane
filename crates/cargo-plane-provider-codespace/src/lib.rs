@@ -12,7 +12,7 @@ mod setup;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::{Endpoint, Host, Provider, Setup};
+use cargo_plane_provider::{BuildEnvironment, Endpoint, Host, Provider, Setup};
 use serde::Deserialize;
 
 use self::gh::Gh;
@@ -23,6 +23,9 @@ pub struct Config {
     codespace: String,
     /// Path to gh; found on PATH when unset.
     gh: Option<String>,
+    /// Set by docker-plane; only changes how messages name the frontend.
+    #[serde(default)]
+    build_environment: BuildEnvironment,
 }
 
 impl Config {
@@ -112,7 +115,10 @@ impl Provider for Codespace {
 
     fn purge(&self, config: &Config, host: &dyn Host) -> Result<bool> {
         if !host.interactive() {
-            bail!("`cargo plane purge` asks for confirmation; run it in a terminal");
+            bail!(
+                "`{} purge` asks for confirmation; run it in a terminal",
+                config.build_environment.command()
+            );
         }
         let gh = config.gh()?;
         let name = &config.codespace;

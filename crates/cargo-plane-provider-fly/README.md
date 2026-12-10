@@ -8,6 +8,9 @@ The image `setup` deploys runs sshd (on port 2222; Fly's own SSH server for
 the machine after `IDLE_MINUTES` (default 15) without SSH connections. You
 only pay for the machine while it runs, plus storage.
 
+[docker-plane](../docker-plane/README.md) uses this provider too. There the
+image is a Docker host instead: see [Docker host](#docker-host).
+
 ## Setup
 
 ```sh
@@ -101,3 +104,23 @@ app = "cargo-plane-you-1a2b"
 # ssh_host = "<id>.vm.<app>.internal"  # skip the proxy if you're on Fly's WireGuard network
 # flyctl = "/path/to/flyctl"
 ```
+
+## Docker host
+
+`docker plane setup fly` goes through the same steps and options, for a remote
+with `build_environment = "docker"` in `.docker/plane.toml`. What differs:
+
+- the default app name is `docker-plane-<project>-<user>`;
+- the machine is built from [`image/Dockerfile.docker`](image/Dockerfile.docker):
+  dockerd, sshd on port 2222 and the same idle watchdog, without a Rust
+  toolchain;
+- Docker's data directory is `/data/docker` on the volume, so images and the
+  BuildKit cache survive machine stops and `--rebuild`;
+- the machine is tagged with the metadata `plane-build-environment=docker`.
+
+An app's machine serves one of the two. cargo-plane refuses a Docker host and
+docker-plane a Rust builder, both with a hint to use another app or `--rebuild`.
+`--eject` and `--dockerfile` work on the Docker host's image when run through
+docker-plane. A custom image must keep what the default one does: sshd on port
+2222 accepting the keys in `SSH_AUTHORIZED_KEYS`, a Docker daemon, and exiting
+when idle.

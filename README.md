@@ -8,6 +8,12 @@ compiling. Providers handle the remote's lifecycle: a plain SSH host, a
 Docker or Podman container on an SSH host, a Fly.io Machine that starts on
 demand and stops itself when idle, or a GitHub Codespace.
 
+For Docker image builds there's
+[`docker-plane`](crates/docker-plane/README.md) in this repository:
+`docker plane build` and `docker plane bake` run Docker Buildx on a remote
+machine with the same SSH, Fly.io and Codespaces providers, configured
+separately in `.docker/plane.toml`.
+
 ```sh
 cargo plane check
 cargo plane clippy -- -D warnings
@@ -42,8 +48,9 @@ and a Rust toolchain (rustup's `~/.cargo/env` is sourced automatically).
 
 The `Release binaries` workflow builds archives when a `v<version>` tag is
 pushed. The tag must match the version in `Cargo.toml`. After all four builds
-succeed, the workflow attaches the archives to a GitHub release. Each archive
-contains `cargo-plane`, `LICENSE` and `README.md`; the providers are compiled in.
+succeed, the workflow attaches the archives to a GitHub release. Each target
+gets two archives, one with `cargo-plane` and one with `docker-plane`, each
+with `LICENSE` and its `README.md`; the providers are compiled in.
 The workflow does not publish crates to crates.io.
 
 For the first release with binstall support, publish a new crate version that
@@ -308,6 +315,12 @@ During setup, `Host` can also save the remote's config and run commands on it.
 See [`crates/cargo-plane-provider-ssh`](crates/cargo-plane-provider-ssh/src/lib.rs)
 for the smallest complete provider, and the Fly and Codespaces crates for ones
 with a setup.
+
+A remote's table with `build_environment = "docker"` belongs to docker-plane:
+the remote is a Docker host instead of a Rust one. The built-in SSH, Fly and
+Codespaces providers read it through `Setup::environment()` and
+`BuildEnvironment`. cargo-plane never sets it, so a plugin that only serves
+cargo-plane can ignore it.
 
 Plugins run with your permissions, like any program you install.
 

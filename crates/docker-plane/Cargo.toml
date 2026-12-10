@@ -1,0 +1,34 @@
+[package]
+name = "docker-plane"
+version.workspace = true
+edition = "2024"
+description = "Docker, but in the cloud(s): run Buildx image builds on a remote machine with cargo-plane's providers (SSH, Fly.io, Codespaces)"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/robinvandernoord/cargo-plane"
+keywords = ["docker", "buildkit", "remote", "build", "cloud"]
+categories = ["development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }.tgz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }"
+
+[features]
+default = ["ssh", "fly", "codespace"]
+# Built-in providers, the same crates cargo-plane uses. A build without one
+# can't use remotes of that kind.
+ssh = ["dep:cargo-plane-provider-ssh"]
+fly = ["dep:cargo-plane-provider-fly"]
+codespace = ["dep:cargo-plane-provider-codespace"]
+
+[dependencies]
+cargo-plane-provider = { version = "0.4.0", path = "../cargo-plane-provider" }
+cargo-plane-provider-ssh = { version = "0.4.0", path = "../cargo-plane-provider-ssh", optional = true }
+cargo-plane-provider-fly = { version = "0.4.0", path = "../cargo-plane-provider-fly", optional = true }
+cargo-plane-provider-codespace = { version = "0.4.0", path = "../cargo-plane-provider-codespace", optional = true }
+anyhow = "1"
+serde_json = "1"
+tempfile = "3"
+toml = { version = "0.9", features = ["preserve_order"] }
+toml_edit = "0.23"

@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use cargo_plane_provider::Host;
+use cargo_plane_provider::{BuildEnvironment, Host};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 /// Metadata marking the machine cargo-plane builds on.
 pub const METADATA_KEY: &str = "cargo-plane";
 pub const METADATA_VALUE: &str = "builder";
+/// Metadata saying what the builder's image builds; absent on Rust builders.
+pub const ENVIRONMENT_KEY: &str = "plane-build-environment";
+pub const ENVIRONMENT_DOCKER: &str = "docker";
 
 pub struct Flyctl {
     bin: PathBuf,
@@ -36,6 +39,19 @@ struct MachineConfig {
 }
 
 impl Machine {
+    /// What the machine's image was built for.
+    pub fn environment(&self) -> BuildEnvironment {
+        match self
+            .config
+            .metadata
+            .get(ENVIRONMENT_KEY)
+            .map(String::as_str)
+        {
+            Some(ENVIRONMENT_DOCKER) => BuildEnvironment::Docker,
+            _ => BuildEnvironment::Cargo,
+        }
+    }
+
     pub fn is_builder(&self) -> bool {
         self.config.metadata.get(METADATA_KEY).map(String::as_str) == Some(METADATA_VALUE)
     }
@@ -59,8 +75,7 @@ impl Flyctl {
     }
 
     pub fn require(configured: Option<&str>) -> Result<Self> {
-        Self::locate(configured)
-            .context("flyctl not found; run `cargo plane setup fly` to install it")
+        Self::locate(configured).context("flyctl not found; run `setup fly` again to install it")
     }
 
     pub fn path(&self) -> &Path {
