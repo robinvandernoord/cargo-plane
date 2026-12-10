@@ -3,6 +3,10 @@
 //! SSH; cargo-plane does everything else (syncing, running cargo, fetching
 //! artifacts).
 //!
+//! docker-plane uses the same providers for lifecycle and SSH connectivity and
+//! leaves the build itself to Docker Buildx. It marks its remotes with
+//! `build_environment = "docker"`; see [`BuildEnvironment`].
+//!
 //! A plugin is a binary named `cargo-plane-provider-<name>` on PATH. Remotes
 //! with `provider = "<name>"` use it:
 //!
@@ -144,7 +148,8 @@ pub trait Provider {
 pub struct Setup {
     /// Name of the remote being set up (`--remote`, default: the provider's name).
     pub remote: String,
-    /// The Cargo workspace setup was run in, if any.
+    /// The project setup was run in, if any: the Cargo workspace, or for
+    /// docker-plane the directory holding `.docker/plane.toml`.
     pub project_dir: Option<PathBuf>,
     /// The remote's current table in the project's config, if it exists.
     pub config: Option<Value>,
@@ -152,7 +157,86 @@ pub struct Setup {
     pub args: Vec<String>,
 }
 
-/// cargo-plane's side: the terminal, and during setup the config and the
+impl Setup {
+    /// What the remote being set up will build.
+    pub fn environment(&self) -> BuildEnvironment {
+        self.config
+            .as_ref()
+            .map(BuildEnvironment::of)
+            .unwrap_or_default()
+    }
+}
+
+/// What a remote builds, and so which frontend it belongs to. Frontends other
+/// than cargo-plane say so with `build_environment` in the remote's table;
+/// without it a remote is cargo-plane's, so existing configs and plugins keep
+/// working unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildEnvironment {
+    /// Rust builds for cargo-plane: the remote needs rsync, a C compiler and cargo.
+    #[default]
+    Cargo,
+    /// Image builds for docker-plane: the remote needs a Docker daemon the SSH
+    /// user can reach. Buildx does the rest.
+    Docker,
+}
+
+impl BuildEnvironment {
+    /// The key in a remote's table that selects the environment.
+    pub const KEY: &'static str = "build_environment";
+
+    /// The environment a remote's table asks for.
+    pub fn of(config: &Value) -> Self {
+        match config.get(Self::KEY).and_then(Value::as_str) {
+            Some("docker") => Self::Docker,
+            _ => Self::Cargo,
+        }
+    }
+
+    /// The frontend's name, for messages and resource names.
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo-plane",
+            Self::Docker => "docker-plane",
+        }
+    }
+
+    /// The frontend as users invoke it, for instructions.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo plane",
+            Self::Docker => "docker plane",
+        }
+    }
+
+    /// The frontend's project config file.
+    pub fn config_file(self) -> &'static str {
+        match self {
+            Self::Cargo => ".cargo/plane.toml",
+            Self::Docker => ".docker/plane.toml",
+        }
+    }
+}
+
+/// Setup for [`BuildEnvironment::Docker`], after [`Host::save_config`]: check
+/// that the SSH user can use Docker on the remote. Nothing is installed or
+/// changed; Buildx starts its BuildKit container there afterwards.
+pub fn require_docker(host: &dyn Host) -> Result<()> {
+    let output = host.run_remote("docker info >/dev/null", true)?;
+    if !output.success {
+        bail!(
+            "Docker isn't usable by the SSH user on the remote: {}\n\
+             Install and start Docker there and give that user access to its socket, \
+             then rerun setup.",
+            output.stderr.trim()
+        );
+    }
+    host.status("Found", "Docker on the remote");
+    Ok(())
+}
+
+/// The frontend's side: the terminal, and during setup the config and the
 /// remote itself.
 pub trait Host {
     /// A cargo-style status line: `    Starting machine abc`.
@@ -169,7 +253,8 @@ pub trait Host {
     fn confirm(&self, question: &str, default: bool) -> Result<bool>;
 
     /// Setup only: merge `config` (a JSON object) into the remote's table in
-    /// the project's `.cargo/plane.toml`, creating it if needed.
+    /// the frontend's project config (`.cargo/plane.toml` for cargo-plane),
+    /// creating it if needed.
     fn save_config(&self, config: &Value) -> Result<()>;
 
     /// Setup only, after [`Host::save_config`]: run a POSIX shell command on
@@ -273,6 +358,33 @@ pub fn stable_hash(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_defaults_to_cargo() {
+        use serde_json::json;
+        assert_eq!(
+            BuildEnvironment::of(&json!({ "host": "box" })),
+            BuildEnvironment::Cargo
+        );
+        assert_eq!(
+            BuildEnvironment::of(&json!({ "build_environment": "docker" })),
+            BuildEnvironment::Docker
+        );
+        let setup = |config| Setup {
+            remote: "box".into(),
+            project_dir: None,
+            config,
+            args: Vec::new(),
+        };
+        assert_eq!(setup(None).environment(), BuildEnvironment::Cargo);
+        assert_eq!(
+            setup(Some(json!({ "build_environment": "docker" }))).environment(),
+            BuildEnvironment::Docker
+        );
+        // The typed form providers put in their config agrees.
+        let typed: BuildEnvironment = serde_json::from_value(json!("docker")).unwrap();
+        assert_eq!(typed, BuildEnvironment::Docker);
+    }
 
     #[test]
     fn hash_is_stable() {

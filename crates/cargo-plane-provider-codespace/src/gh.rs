@@ -109,7 +109,7 @@ impl Gh {
             .with_context(|| {
                 format!(
                     "can't find codespace `{name}` (stopped codespaces are deleted after their \
-                     retention period); run `cargo plane setup codespace` to create a new one"
+                     retention period); rerun `setup codespace` to create a new one"
                 )
             })
     }

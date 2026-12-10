@@ -49,7 +49,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build
-        run: cargo +stable build --release --locked -p cargo-plane --target "$TARGET"
+        run: cargo +stable build --release --locked -p cargo-plane -p docker-plane --target "$TARGET"
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -57,6 +57,8 @@ jobs:
           "target/$TARGET/release/cargo-plane" --version
           mkdir -p dist
           tar -czf "dist/cargo-plane-$TARGET-v$VERSION.tgz" -C "target/$TARGET/release" cargo-plane -C "$GITHUB_WORKSPACE" LICENSE README.md
+          "target/$TARGET/release/docker-plane" --version
+          tar -czf "dist/docker-plane-$TARGET-v$VERSION.tgz" -C "target/$TARGET/release" docker-plane -C "$GITHUB_WORKSPACE" LICENSE -C "$GITHUB_WORKSPACE/crates/docker-plane" README.md
       - uses: actions/upload-artifact@v7
         with:
           name: cargo-plane-${{ matrix.target }}
